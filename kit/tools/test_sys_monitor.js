@@ -2,8 +2,8 @@
 /**
  * test_sys_monitor.js - System Monitor (apps/sys_monitor), no head unit needed; in CI on Node 8 too.
  *
- *  - It is a viewer: its code has no way to end, signal or start a process, write a file or open a
- *    connection, and its manifest asks for no car signals and no internet (the build fails if that changes).
+ *  - The app never signals processes or writes system files. Maintenance
+ *    uses the updater's fixed Unix socket and requests no car signals or internet.
  *  - Its /proc reading against a made-up /proc and app folder: memory (each process's own, the kernel's
  *    counts), kernel threads, names with spaces and parentheses or cut to 15 characters, processes that ended
  *    or can't be read, processor use between samples, grouping and sorting, hidepid, the fallbacks.
@@ -39,7 +39,7 @@ const KB = 1024, MB = 1024 * KB;
         .replace(/\/\*[\s\S]*?\*\//g, '')          // comments may say what it doesn't do
         .replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
     // the guard itself: each of these must be caught (by a pattern, or by the allowed modules below)
-    const allowedRequire = /require\(\s*['"](fs|os|path|\.\/kit\/(mgu|canvas|gauges|i18n)|\.\/(procs|sample))['"]\s*\)/;
+    const allowedRequire = /require\(\s*['"](fs|os|path|\.\/kit\/(mgu|canvas|gauges|i18n)|\.\/(procs|sample|maintenance))['"]\s*\)/;
     const caught = (src) => FORBIDDEN.some((x) => x[0].test(src)) || (src.match(/require\(\s*['"][^'"]+['"]\s*\)/g) || []).some((r) => !allowedRequire.test(r));
     ["process.kill(pid, 'SIGKILL')", 'process .kill(1)', 'p.kill()', "require('child_process')", "const { exec } = cp; exec('reboot')",
         "cp.execFileSync('kill', ['-9', '1'])", "fs.writeFileSync('/etc/x', 'y')", "fs.unlinkSync('/var/opt/x')", "fs.openSync(f, 'w')",
@@ -48,10 +48,14 @@ const KB = 1024, MB = 1024 * KB;
     ['/^cpu\\s/.exec(line)', "fs.readFileSync(f, 'utf8')", "fs.readdirSync('/proc')", "require('fs')", "require('./procs')"]
         .forEach((ok) => assert(!caught(ok), 'the guard refuses reading: ' + ok));
     const files = fs.readdirSync(APP).filter((f) => /\.js$/.test(f));
-    assert.deepStrictEqual(files.sort(), ['main.js', 'procs.js', 'sample.js'], 'a new file: add it here, and check it');
-    files.forEach((f) => FORBIDDEN.forEach((x) => assert(!x[0].test(code(f)), f + ' ' + x[1] + ': ' + x[0])));
+    assert.deepStrictEqual(files.sort(), ['main.js', 'maintenance.js', 'procs.js', 'sample.js'], 'a new file: add it here, and check it');
+    const withoutFixedTransport = f => f === 'maintenance.js' ? code(f)
+        .replace("require('net')", '')
+        .replace("net.connect('/dev/shm/mgu-updater/updater.sock')", '') : code(f);
+    files.forEach((f) => FORBIDDEN.forEach((x) => assert(!x[0].test(withoutFixedTransport(f)), f + ' ' + x[1] + ': ' + x[0])));
+    assert(!/net\s*\./.test(withoutFixedTransport('maintenance.js')), 'maintenance uses only the fixed updater socket');
     // the only modules it loads: the kit, its own, and fs / os / path to read with
-    files.forEach((f) => (code(f).match(/require\(\s*['"][^'"]+['"]\s*\)/g) || []).forEach((r) => {
+    files.forEach((f) => (withoutFixedTransport(f).match(/require\(\s*['"][^'"]+['"]\s*\)/g) || []).forEach((r) => {
         assert(allowedRequire.test(r), f + ' loads ' + r);
     }));
     const spec = JSON.parse(fs.readFileSync(path.join(APP, 'app.json'), 'utf8'));

@@ -447,6 +447,7 @@ class Sampler {
                 mem: own, rss: s.rss, anon: s.anon, file: s.file, shm: s.shm, swap: s.swap, threads: s.threads, cpu,
                 app: app ? app.name : null, named: app ? app.named : null, kind: app ? app.kind : null, store: app ? app.store : false,
                 self: pid === this.selfPid,
+                start: stat && stat.start,
                 age: stat && stat.start != null && up != null ? Math.max(0, up - stat.start / HZ) : null,
             });
         });

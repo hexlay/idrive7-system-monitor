@@ -11,10 +11,8 @@
  *              processes added up) or per process (setting "Group processes by app"); tap any heading to sort
  *              by it (again: the other way round), a row for its details
  *
- * A viewer: it reads Linux /proc and the MGU Store's records (procs.js) and nothing else. It never writes a
- * file of its own besides what the kit keeps for every app (settings, log), never starts a program, signals or
- * ends a process, and opens no connection (kit/tools/test_sys_monitor.js fails the build if it ever does). It
- * runs as its own unprivileged uid, so the kernel would refuse it anyway. Foreground only: nothing is read or
+ * Sampling uses Linux /proc and the MGU Store's records. The authenticated
+ * updater handles maintenance and process-stop requests. Foreground only: nothing is read or
  * drawn while the app is off screen, and leaving it lets go of everything it gathered (the process itself stays
  * until MainApp stops it: an app that exits on its own counts as a crash, see kit/runtime/mgu.js). On a computer without /proc (the emulator on Windows) it shows sample data,
  * and says so.
@@ -26,10 +24,11 @@ const G = require('./kit/gauges');
 const { t: translate } = require('./kit/i18n');
 const { Sampler, group, sortRows, SORT_FIRST, breakdown, fmtBytes, fmtAge } = require('./procs');
 const { SampleSampler } = require('./sample');
+const maintenance = require('./maintenance');
 
 const W = 1600, H = 520;
-const PAGES = ['Overview', 'Processor', 'Processes'];
-const PG_OVERVIEW = 0, PG_CPU = 1, PG_PROCS = 2;
+const PAGES = ['Overview', 'Processor', 'Processes', 'Maintenance'];
+const PG_OVERVIEW = 0, PG_CPU = 1, PG_PROCS = 2, PG_MAINTENANCE = 3;
 const HISTORY_S = 180;                 // the chart's span, and the span growth is measured over
 const TREND_MIN_S = 30;                // growth is shown once a row has been seen this long
 const MB = 1024 * 1024;
@@ -102,6 +101,7 @@ mgu.run({
         const trend = new Map();            // row key (both groupings) -> [[at, own memory]]
         let page = 0, sortBy = 'mem', sortDir = 'desc', scroll = 0;
         let detail = null;                  // { key, label }: a row's details are shown
+        const maintenanceTab = maintenance.tab(dataDir, sample, redraw);
 
         /* ---------- sampling: only while the screen shows ---------- */
         // (shown: the HMI says the screen is visible, or the frame loop runs - it runs only then)
@@ -185,7 +185,23 @@ mgu.run({
             return sortRows(list, by, dir);
         }
         function openDetail(r) { detail = { key: r.key, label: r.label, scroll: 0 }; redraw(); }
-        function closeDetail() { detail = null; redraw(); }
+        function closeDetail() { detail = detail && detail.parent || null; redraw(); }
+        function stopProcess(row) {
+            if (!maintenance.canOfferStop(row, sample) || !detail) return;
+            const current = detail, p = row.procs[0];
+            if (!current.stop || current.stop.pid !== p.pid || current.stop.start !== p.start ||
+                Date.now() - current.stop.at > 5000) {
+                current.stop = { pid: p.pid, start: p.start, at: Date.now() };
+                redraw();
+                return;
+            }
+            current.stop = null;
+            current.stopBusy = true;
+            redraw();
+            return maintenance.request(dataDir, 'process-stop', { pid: p.pid, start: p.start, confirm: true })
+                .then(() => { current.stopNote = 'Stop requested'; }, error => { current.stopNote = error.message; })
+                .then(() => { current.stopBusy = false; redraw(); });
+        }
         /** The head unit lets an app see only its own processes: say so where the list would be. */
         function drawRestricted(cv, t, x, y) {
             cv.text('This head unit lets an app see only its own processes.', x, y, 26, t.dim);
@@ -370,6 +386,12 @@ mgu.run({
         let scrollAcc = 0;
         ctx.onScroll((dy) => {
             const inDetail = !!detail;
+            if (!inDetail && page === PG_MAINTENANCE) {
+                scrollAcc += dy;
+                const steps = scrollAcc > 0 ? Math.floor(scrollAcc / 61) : Math.ceil(scrollAcc / 61);
+                if (steps) { scrollAcc -= steps * 61; maintenanceTab.scroll(steps); }
+                return true;
+            }
             if (!inDetail && page !== PG_PROCS) return false;
             const geo = inDetail ? detailGeo : listGeo, at = inDetail ? detail.scroll : scroll;
             const max = Math.max(0, geo.count - geo.visible);
@@ -482,6 +504,11 @@ mgu.run({
             y += 40;
             if (r.count === 1) {
                 const pr = r.procs[0];
+                const canStop = maintenance.canOfferStop(r, sample);
+                const armed = detail.stop && detail.stop.pid === pr.pid && detail.stop.start === pr.start &&
+                    Date.now() - detail.stop.at <= 5000;
+                G.button(cv, t, 1310, 189, 233, 40, armed ? 'Confirm stop' : 'Kill process',
+                    canStop ? () => stopProcess(r) : null, { key: 'stop-process', color: t.crit, busy: !canStop || !!detail.stopBusy });
                 const states = { R: 'running', S: 'sleeping', D: 'waiting on a device', T: 'stopped', Z: 'ended (zombie)', I: 'idle' };
                 const facts = ['PID ' + pr.pid, 'parent ' + pr.ppid, states[pr.state] || pr.state];
                 if (pr.age != null) facts.push('running for ' + fmtAge(pr.age));
@@ -490,6 +517,9 @@ mgu.run({
                 if (pr.file != null) { row(y, 'Files, shared', fmtBytes(pr.file) + '  ·  shared memory ' + fmtBytes(pr.shm)); y += 40; }
                 const cmd = sampler.command(pr.pid);
                 if (cmd) row(y, 'Command', cmd, { literal: true });
+                const note = detail.stopNote || (armed ? 'Sends a graceful stop to PID ' + pr.pid :
+                    canStop ? '' : 'Stop unavailable for this process');
+                if (note) cv.text(fitText(cv, note, iw, 20, { literal: true }), x, 476, 20, t.dim, { literal: true });
                 return;
             }
             // a group: its processes, the largest first; a list that doesn't fit scrolls (a finger, the controller)
@@ -506,6 +536,11 @@ mgu.run({
                 const opts = { literal: true };
                 const command = fitText(cv, sampler.command(pr.pid) || pr.name, iw - 480 - 20, 22, opts);
                 cv.text(command, x + 480, ry, 22, t.dim, opts);
+                cv.target(x, ry - 25, iw - 12, rowH, () => {
+                    const parent = detail;
+                    openDetail({ key: 'pid:' + pr.pid, label: pr.name });
+                    detail.parent = parent;
+                }, 'detail-pid-' + pr.pid);
             });
             // where the list is: a bar at its right edge
             if (procs.length > visible) {
@@ -556,6 +591,7 @@ mgu.run({
             else if (detail) drawDetail(cv, t);
             else if (page === PG_OVERVIEW) drawOverview(cv, t);
             else if (page === PG_CPU) drawProcessor(cv, t);
+            else if (page === PG_MAINTENANCE) maintenanceTab.draw(cv, t, G, fitText);
             else drawProcesses(cv, t);
             G.frame(cv, t, PAGES, page);   // no status chips: the pages show memory themselves
             await ui.image('MAIN_GFX', cv);
@@ -563,8 +599,13 @@ mgu.run({
         /** Draw now (after a tap, a sample, a setting); a failed frame is logged, the next one tries again. */
         function redraw() { if (shown) render().catch((e) => log.error('render', e)); }
 
-        ui.onClick('BTN_PAGE', () => { page = (page + 1) % PAGES.length; detail = null; return render(); });
-        ctx.onTab((i) => { page = i; detail = null; return render(); });
+        function selectPage(i) {
+            page = i; detail = null; scrollAcc = 0;
+            if (page === PG_MAINTENANCE) maintenanceTab.open('backups');
+            return render();
+        }
+        ui.onClick('BTN_PAGE', () => selectPage((page + 1) % PAGES.length));
+        ctx.onTab(selectPage);
         ctx.loop('MAIN', 4, loopFrame, { maxFps: 15 });
         if (ctx.onLayout) ctx.onLayout(redraw);
         if (ui.isVisible && ui.isVisible('MAIN')) startSampling();

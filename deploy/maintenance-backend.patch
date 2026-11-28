@@ -1,0 +1,578 @@
+diff --git a/deploy/unit/mgu-app-fallback.service b/deploy/unit/mgu-app-fallback.service
+index eb9408e..77422f1 100644
+--- a/deploy/unit/mgu-app-fallback.service
++++ b/deploy/unit/mgu-app-fallback.service
+@@ -5,6 +5,7 @@ Before=oapcontroller.service app-privacy.service
+ [Service]
+ Type=oneshot
+ RemainAfterExit=yes
++ExecStartPre=-/bin/sh /var/opt/mgu-deploy/mgu-deploy.sh apply-orphan-plan
+ ExecStart=/bin/sh -c 'C=/var/opt/mgu-deploy/main.js; S=/var/opt/mgu-deploy/main.js.stamp; N=/run/mgu-deploy/main.fallback-boot.js; mkdir -p /run/mgu-deploy; B=/usr/lib/oap-mainapp/src/main.bundle.js; [ -f "$B" ] || B=/usr/lib/oap-mainapp/src/main.js; A=/usr/lib/oap-mainapp/src/AppManagement/AppManagement.bundle.js; [ -f "$A" ] || A=/usr/lib/oap-mainapp/src/AppManagement/AppManagement.js; P=/var/opt/app-privacy/current/patch_mainapp.js; [ -f "$P" ] || P=; inputs() { md5sum "$B" "$A" /var/opt/mgu-deploy/current/fallback_build.js $P /etc/systemd/system/mgu-app-fallback.service 2>&1; }; if [ -f "$S" ] && [ "$(cat "$S")" = "$(inputs; md5sum "$C" 2>&1)" ]; then echo "fallback copy unchanged since its build: $C"; mount --bind "$C" "$B"; exit; fi; rm -f "$S"; /usr/bin/node /var/opt/mgu-deploy/current/fallback_build.js "$B" "$N" /var/opt/public/oap/oap_12201/data/custom_apps.json || exit 0; if [ -f /var/opt/app-privacy/current/patch_mainapp.js ]; then /usr/bin/node /var/opt/app-privacy/current/patch_mainapp.js apply --main "$N" --json >/dev/null && /usr/bin/node --check "$N" || exit 0; fi; cmp -s "$N" "$C" || { cp -f "$N" "$C.tmp" && mv -f "$C.tmp" "$C"; } || exit 0; rm -f "$N"; { inputs; md5sum "$C" 2>&1; } > "$S.tmp" && mv "$S.tmp" "$S"; mount --bind "$C" "$B"'
+ ExecStop=/bin/sh -c 'umount /usr/lib/oap-mainapp/src/main.bundle.js 2>/dev/null || umount /usr/lib/oap-mainapp/src/main.js || true'
+ 
+diff --git a/deploy/unit/mgu-deploy.js b/deploy/unit/mgu-deploy.js
+index 7b06725..6baef02 100644
+--- a/deploy/unit/mgu-deploy.js
++++ b/deploy/unit/mgu-deploy.js
+@@ -9328,6 +9328,340 @@ function removeAppSources(id) {
+     var ops = preinstalledFor(id).map(function (p) { return { type: 'delete', path: p }; });
+     if (ops.length) rootfsWindow(ops);
+ }
++/* Maintenance summaries and checksums of the stored copies. Snapshot
++ * verification compares the archive's bytes, independently of live files. */
++function maintenanceSummaries() {
++    if (!fs.existsSync(BACKUPS_DIR)) return [];
++    return fs.readdirSync(BACKUPS_DIR).filter(function (name) {
++        return /^[a-zA-Z0-9_-]+$/.test(name);
++    }).sort().reverse().map(function (name) {
++        var data = readJsonOrNull(path.join(BACKUPS_DIR, name, 'manifest.json'));
++        return data && Array.isArray(data.entries) ? {
++            name: name, created: data.created, command: data.command, files: data.entries.length
++        } : null;
++    }).filter(Boolean).slice(0, 16);
++}
++function maintenanceVerify(name) {
++    if (!name || !/^[a-zA-Z0-9_-]+$/.test(name)) throw refuse('invalid backup name');
++    var directory = path.join(BACKUPS_DIR, name), manifest = readJsonOrNull(path.join(directory, 'manifest.json'));
++    if (!manifest || !Array.isArray(manifest.entries)) throw refuse('backup manifest unavailable');
++    var bad = 0, checked = 0;
++    manifest.entries.forEach(function (entry) {
++        if (!entry || entry.kind !== 'file') return;
++        checked++;
++        if (typeof entry.stored !== 'string' || !/^files\/[0-9]+$/.test(entry.stored)) {
++            bad++;
++            return;
++        }
++        try {
++            var file = path.join(directory, entry.stored), st = fs.lstatSync(file);
++            if (!st.isFile() || sha256File(file) !== entry.sha256) bad++;
++        } catch (err) { bad++; }
++    });
++    return { name: name, checked: checked, bad: bad, ok: checked > 0 && bad === 0 };
++}
++function maintenancePackages(name) {
++    if (!name || !/^[a-zA-Z0-9_-]{1,80}$/.test(name)) throw refuse('invalid backup name');
++    var directory = path.join(BACKUPS_DIR, name), manifest = readJsonOrNull(path.join(directory, 'manifest.json'));
++    if (!manifest || !Array.isArray(manifest.entries)) throw refuse('backup manifest unavailable');
++    var staged = [];
++    manifest.entries.forEach(function (entry) {
++        if (!entry || entry.kind !== 'file' || typeof entry.path !== 'string' ||
++            path.dirname(entry.path) !== preinstalledDir() ||
++            typeof entry.stored !== 'string' || !/^files\/[0-9]+$/.test(entry.stored)) return;
++        var file = path.basename(entry.path), match = /^([A-Za-z0-9_.-]{1,80})@(\d+\.\d+\.\d+[A-Za-z0-9.-]*)\.tgz$/.exec(file);
++        if (!match || match[1] === '.' || match[1] === '..') return;
++        var id = match[1], versions = preinstalledFor(id);
++        var blocked = fs.existsSync(appEntryFile(id)) ? 'Already installed. Use the Store to undo an update.' :
++            versions.some(function (p) { return p !== entry.path; }) ? 'Another package is already staged.' : '';
++        if (!blocked && versions.length && sha256File(entry.path) !== entry.sha256) blocked = 'The staged package has changed.';
++        staged.push({ id: id, version: match[2], file: file, blocked: blocked, entry: entry,
++            source: path.join(directory, entry.stored) });
++    });
++    return staged;
++}
++function maintenanceRestore(name, file) {
++    if (isId8() || unitInfo().hmi !== 'ID7') throw refuse('package recovery needs iDrive 7');
++    var selected = maintenancePackages(name).filter(function (row) { return row.file === file; });
++    if (selected.length !== 1) throw refuse('select a single package from the restore preview');
++    var row = selected[0];
++    if (row.blocked) throw refuse(row.blocked);
++    if (!maintenanceVerify(name).ok) throw refuse('backup verification failed');
++    guardRefuse('a maintenance package restore');
++    var state = loadState();
++    ensureFallback(state, false);
++    /* Check the live inventory again after fallback preparation. MainApp
++     * handles registration and allocates the app's UID on startup. */
++    row = maintenancePackages(name).filter(function (candidate) { return candidate.file === file; })[0];
++    if (!row || row.blocked || sha256File(row.source) !== row.entry.sha256) {
++        throw refuse('the backup or live app inventory changed');
++    }
++    var backup = takeSnapshot('maintenance-restore', [row.entry.path, customAppsFile()]);
++    if (!fs.existsSync(row.entry.path)) rootfsWindow([{
++        type: 'copy', src: row.source, path: row.entry.path, mode: row.entry.mode, uid: row.entry.uid, gid: row.entry.gid
++    }]);
++    if (sha256File(row.entry.path) !== row.entry.sha256) throw fail('restored package checksum mismatch');
++    if (!customAppsPut(row.id)) throw fail('package recovered but could not list it for MainApp; safety backup ' + backup);
++    rebuildFallback(false);
++    saveState(state);
++    return { id: row.id, version: row.version, backup: path.basename(backup), state: 'staged' };
++}
++
++function orphanPlanFile() { return path.join(DEPLOY_DIR, 'orphan-plan.json'); }
++function orphanResultFile() { return path.join(DEPLOY_DIR, 'orphan-result.json'); }
++
++function orphanProcessUids() {
++    if (FAKE) return {};
++    var uids = {};
++    fs.readdirSync(CFG.proc).filter(function (name) { return /^\d+$/.test(name); }).forEach(function (pid) {
++        var text;
++        try { text = fs.readFileSync(path.join(CFG.proc, pid, 'status'), 'utf8'); }
++        catch (err) { if (err.code === 'ENOENT' || err.code === 'ESRCH') return; throw err; }
++        var ids = /^Uid:\s+([\d\t ]+)$/m.exec(text);
++        if (ids) ids[1].trim().split(/\s+/).forEach(function (id) { uids[id] = true; });
++    });
++    return uids;
++}
++
++function orphanScan(inspect) {
++    var previous = psSnapshot;
++    psSnapshot = psLines();
++    try { return orphanScanNow(inspect); } finally { psSnapshot = previous; }
++}
++
++/* A native duplicate may be cleared only when the orphan has no files
++ * outside its source and its source is byte-for-byte the same version. */
++function nativeOrphanProof(home, registered, mounts) {
++    var current = appHome(registered.uid);
++    if (mounts.some(function (point) { return point === current || point.indexOf(current + '/') === 0; })) return null;
++    if (!lstatOrNull(current) || !lstatOrNull(path.join(current, 'source')) ||
++        !fs.lstatSync(current).isDirectory() || !fs.lstatSync(path.join(current, 'source')).isDirectory()) return null;
++    if (walk(home, '', []).some(function (e) {
++        return e.rel !== 'source' && e.rel.indexOf('source/') !== 0 && !e.stat.isDirectory();
++    })) return null;
++    function source(hashHome) {
++        var rows = walk(path.join(hashHome, 'source'), '', []), items = [];
++        for (var i = 0; i < rows.length; i++) {
++            var e = rows[i];
++            if (!(e.stat.isFile() || e.stat.isDirectory())) return null;
++            items.push(JSON.stringify([e.rel, e.stat.mode & 0o777, e.stat.isFile() ?
++                sha256File(path.join(hashHome, 'source', e.rel)) : 'directory']));
++        }
++        return sha256Buf(Buffer.from(items.sort().join('\n')));
++    }
++    var old = source(home);
++    return old && old === source(current) ? old : null;
++}
++
++function orphanScanNow(inspect) {
++    var pool = appUids(), rows = [];
++    var queue = readJsonOrNull(orphanPlanFile()), result = readJsonOrNull(orphanResultFile());
++    if (!pool) return { available: false, rows: rows, queue: queue, result: result };
++    var registry = registryEntries(), malformed = registry.some(function (row) { return row.unreadable; });
++    var known = loadState().apps;
++    var reservations = {}, uidText = null, mounts = null, running = null;
++    try { running = orphanProcessUids(); } catch (err) { /* process ownership unavailable */ }
++    try { uidText = fs.readFileSync(uidsFile(), 'utf8'); } catch (err) { /* identity unavailable */ }
++    try { mounts = fs.readFileSync(CFG.procMounts, 'utf8').split('\n').map(function (line) {
++        return (line.split(' ')[1] || '').replace(/\\([0-7]{3})/g, function (_, octal) {
++            return String.fromCharCode(parseInt(octal, 8));
++        });
++    }); } catch (err) { /* storage identity unavailable */ }
++    if (uidText !== null) uidText.split(/\r?\n/).forEach(function (line) {
++        var match = /^(\d+)=(.+)$/.exec(line);
++        if (match) reservations[Number(match[1])] = true;
++        else if (line.trim()) malformed = true;
++    });
++    var active = Object.create(null);
++    registry.forEach(function (record) {
++        if (!record.entry || !record.entry.userId) return;
++        var app = installedApp(record.id);
++        if (app) active[record.id] = app;
++    });
++    pool.held.forEach(function (held) {
++        var home = appHome(held.uid), file = path.join(home, 'source', 'package.json');
++        var st = lstatOrNull(home), source = lstatOrNull(path.dirname(file)), manifest = lstatOrNull(file);
++        var pkg = source && source.isDirectory() && manifest && manifest.isFile() ? readJsonOrNull(file) : null;
++        var id = pkg && typeof pkg.name === 'string' ? pkg.name : null;
++        var version = pkg && typeof pkg.version === 'string' ? pkg.version : null;
++        var registered = id && active[id];
++        var row = { uid: held.uid, id: id, version: version, installedVersion: registered ? registered.version : null,
++            canArchive: false, canReclaim: false, token: null };
++        if (uidText === null || malformed || mounts === null || running === null) row.reason = 'UID ownership or mount information is incomplete';
++        else if (reservations[held.uid]) row.reason = 'MainApp still has a reservation for this UID';
++        else if (!pkg || !id || !version || !st || !st.isDirectory()) row.reason = 'The home has no reliable package identity';
++        else if (mounts.some(function (point) { return point === home || point.indexOf(home + '/') === 0; })) {
++            row.reason = 'The app home contains a mount';
++        } else if (running[held.uid] || appRunning(held.uid)) row.reason = 'An app process is still using this UID';
++        else if (Date.now() - Math.max(st.mtime.getTime(), source.mtime.getTime(), manifest.mtime.getTime(),
++            (lstatOrNull(path.join(home, 'data')) || st).mtime.getTime()) < CFG.leftoverAgeS * 1000) {
++            row.reason = 'The home was modified recently';
++        } else {
++            try {
++                row.token = sha256Buf(Buffer.from(JSON.stringify([held.uid, st.dev, st.ino, st.mtime.getTime(), id, version, sha256File(file)])));
++                row.canArchive = true;
++                row.canReclaim = pkg.mguLocalOnly === true && held.reclaimable &&
++                    Object.prototype.hasOwnProperty.call(known, id);
++                row.reason = row.canReclaim ? 'Store-managed home with no live UID claim' : 'Archive for review.';
++                if (!row.canReclaim && pkg.mguLocalOnly !== true && registered && registered.pkg.mguLocalOnly !== true &&
++                    registered.version === version) {
++                    if (Number(inspect) === held.uid) {
++                        var proof = nativeOrphanProof(home, registered, mounts);
++                        if (proof) {
++                            row.canReclaim = true;
++                            row.token = sha256Buf(Buffer.from(JSON.stringify([row.token, registered.uid, proof])));
++                            row.reason = 'BMW duplicate verified against the registered copy';
++                        } else row.reason = 'Native copies differ or the orphan has extra files. Archive only.';
++                    } else row.reason = 'Same BMW version is registered. Open to compare the files.';
++                }
++            } catch (err) { row.reason = 'The app home changed during the scan'; }
++        }
++        rows.push(row);
++    });
++    rows.sort(function (a, b) { return Number(b.canReclaim) - Number(a.canReclaim) || Number(b.canArchive) - Number(a.canArchive) || a.uid - b.uid; });
++    return { available: true, min: pool.min, max: pool.max, free: pool.free, rows: rows, queue: queue, result: result };
++}
++
++function orphanCandidate(uid, token, mode) {
++    if (!/^\d{1,8}$/.test(String(uid)) || !/^[a-f0-9]{64}$/.test(token || '') ||
++        (mode !== 'archive' && mode !== 'reclaim')) throw refuse('invalid orphan selection');
++    var row = orphanScan(Number(uid)).rows.filter(function (candidate) { return candidate.uid === Number(uid); })[0];
++    if (!row || row.token !== token || !row.canArchive || (mode === 'reclaim' && !row.canReclaim)) {
++        throw refuse('UID ownership changed or the requested action is unavailable');
++    }
++    return row;
++}
++
++function orphanSchedule(uid, token, mode) {
++    if (isId8() || unitInfo().hmi !== 'ID7') throw refuse('orphan maintenance needs iDrive 7');
++    guardRefuse('an orphan archive');
++    if (fs.existsSync(orphanPlanFile())) throw refuse('finish or cancel the queued orphan action first');
++    var row = orphanCandidate(uid, token, mode);
++    var state = loadState();
++    ensureFallback(state, false);
++    var home = appHome(row.uid);
++    var plan = { uid: row.uid, id: row.id, version: row.version, token: row.token,
++        mode: mode, digest: sha256Buf(Buffer.from(folderDigest(home))) };
++    writeAtomic(orphanPlanFile(), JSON.stringify(plan) + '\n', 0o600);
++    saveState(state);
++    return plan;
++}
++
++function orphanCancel(uid, token) {
++    var plan = readJsonOrNull(orphanPlanFile());
++    if (!plan || plan.uid !== Number(uid) || plan.token !== token) throw refuse('queued selection changed');
++    fs.unlinkSync(orphanPlanFile());
++    fsyncDir(DEPLOY_DIR);
++}
++
++function applyOrphanPlan() {
++    if (!fs.existsSync(orphanPlanFile())) return 0;
++    if (!process.env.INVOCATION_ID || isId8() || unitInfo().hmi !== 'ID7' || managerPid()) {
++        throw refuse('orphan work runs only before MainApp starts');
++    }
++    if (!statusLock()) return 0;
++    try {
++        var plan = readJson(orphanPlanFile()), home = appHome(plan.uid);
++        var result = { uid: plan.uid, id: plan.id, mode: plan.mode, state: 'blocked' };
++        function recheck() {
++            if (managerPid() || guardWhy()) throw refuse('MainApp started or the guard is active');
++            orphanCandidate(plan.uid, plan.token, plan.mode);
++            if (sha256Buf(Buffer.from(folderDigest(home))) !== plan.digest) throw refuse('the app home changed since confirmation');
++        }
++        function ownsOutsideHome() {
++            return runOk('find', [CFG.varOpt, '-xdev', '-path', home, '-prune', '-o', '-uid', String(plan.uid), '-print'],
++                { timeout: 10000 }).stdout.trim();
++        }
++        try {
++            recheck();
++            var archive = fs.mkdtempSync(path.join(DEPLOY_DIR, 'orphan-archive-'));
++            var payload = path.join(archive, 'home.tgz');
++            runOk(CFG.tar, ['-czf', payload, '-C', CFG.oap, path.basename(home)], { timeout: 25000 });
++            runOk(CFG.tar, ['-tzf', payload], { timeout: 15000 });
++            fs.chmodSync(payload, 0o600);
++            var fd = fs.openSync(payload, 'r');
++            try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
++            result.archive = path.basename(archive) + '/home.tgz';
++            result.sha256 = sha256File(payload);
++            result.state = 'archived';
++            writeAtomic(path.join(archive, 'archive.json'), JSON.stringify(result) + '\n', 0o600);
++            if (plan.mode === 'reclaim') {
++                recheck();
++                if (ownsOutsideHome()) throw refuse('UID owns files outside this home. The original home was kept.');
++                recheck();
++                var retired = path.join(archive, 'retired-home');
++                fs.renameSync(home, retired);
++                fsyncDir(CFG.oap);
++                fsyncDir(archive);
++                rmrf(retired);
++                if (ownsOutsideHome()) throw refuse('UID still owns files outside the archived home');
++                if (!FAKE) {
++                    runOk(CFG.setquota, ['-u', String(plan.uid), '0', '0', '0', '0', CFG.varOpt], { timeout: 10000 });
++                }
++                var quota = quotaListed();
++                if (!quota || quota[plan.uid]) throw refuse('UID release could not be verified');
++                result.state = 'reclaimed';
++            }
++        } catch (err) {
++            result.error = err.message;
++            warn('orphan UID ' + plan.uid + ': ' + err.message);
++        }
++        writeAtomic(orphanResultFile(), JSON.stringify(result) + '\n', 0o600);
++        fs.unlinkSync(orphanPlanFile());
++        fsyncDir(DEPLOY_DIR);
++        return 0;
++    } finally { releaseLock(); }
++}
++
++function cmdMaintenance(args) {
++    var action = args.positional[0] || 'status', result = {};
++    if (action === 'snapshot') {
++        if (!args.yes) throw refuse('confirm the maintenance snapshot');
++        var paths = [STATE_FILE, customAppsFile(), uidsFile()];
++        registryEntries().forEach(function (row) {
++            paths.push(appEntryFile(row.id));
++            paths = paths.concat(preinstalledFor(row.id));
++            if (row.entry && Number(row.entry.userId) > 0) {
++                paths.push(path.join(appHome(Number(row.entry.userId)), 'source', 'package.json'));
++            }
++        });
++        result.created = path.basename(takeSnapshot('maintenance', paths));
++        result.verification = maintenanceVerify(result.created);
++    } else if (action === 'preview') {
++        result.preview = { name: args.positional[1], packages: maintenancePackages(args.positional[1]).map(function (row) {
++            return { id: row.id, version: row.version, file: row.file, blocked: row.blocked };
++        }) };
++    } else if (action === 'restore') {
++        if (!args.yes) throw refuse('confirm the selected package restore');
++        result.restore = maintenanceRestore(args.positional[1], args.positional[2]);
++    } else if (action === 'orphan-scan' || action === 'orphan-review') {
++        if (action === 'orphan-review' && !/^\d{1,8}$/.test(args.positional[1] || '')) throw refuse('invalid UID');
++        result.orphans = orphanScan(args.positional[1]);
++    } else if (action === 'orphan-queue') {
++        if (!args.yes) throw refuse('confirm the queued orphan action');
++        orphanSchedule(args.positional[1], args.positional[2], args.positional[3]);
++        result.orphans = orphanScan();
++    } else if (action === 'orphan-cancel') {
++        orphanCancel(args.positional[1], args.positional[2]);
++        result.orphans = orphanScan();
++    } else if (action === 'verify') {
++        result.verification = maintenanceVerify(args.positional[1]);
++    } else if (action !== 'status') {
++        throw refuse('unknown maintenance action');
++    }
++    var pool = result.orphans ? (result.orphans.available ? { min: result.orphans.min, max: result.orphans.max,
++        free: result.orphans.free, held: result.orphans.rows } : null) : appUids();
++    result.uids = pool ? {
++        min: pool.min, max: pool.max, free: pool.free, orphaned: pool.held.length,
++        candidates: pool.held.slice(0, 30)
++    } : null;
++    result.snapshots = maintenanceSummaries();
++    result.guard = guardWhy();
++    result.pending = loadState().pending_reboot.length;
++    say(JSON.stringify(result));
++    return 0;
++}
++
+ function cmdBackups() {
+     if (!fs.existsSync(BACKUPS_DIR)) { say('no backups'); return 0; }
+     fs.readdirSync(BACKUPS_DIR).sort().forEach(function (n) {
+@@ -9478,6 +9812,18 @@ function runCommand() {
+         if (args.command === 'remove-all') return cmdRemoveAll(args);
+         if (args.command === 'rollback') return cmdRollback(args);
+         if (args.command === 'restore') return cmdRestore(args);
++        if (args.command === 'apply-orphan-plan') {
++            if (!FAKE && process.getuid() !== 0) throw refuse('run as root');
++            return applyOrphanPlan();
++        }
++        if (args.command === 'maintenance') {
++            if (!FAKE && process.getuid() !== 0) throw refuse('run as root');
++            if (['snapshot', 'restore', 'orphan-queue', 'orphan-cancel'].indexOf(args.positional[0]) >= 0) {
++                if (args.positional[0] !== 'orphan-cancel' && !args.yes) throw refuse('confirm the maintenance change');
++                acquireLock(); locked = true;
++            }
++            return cmdMaintenance(args);
++        }
+         if (args.command === 'backups') return cmdBackups();
+         if (args.command === 'fallback') return cmdFallback(args);
+         if (args.command === 'updater-token') return cmdUpdaterToken(args);
+diff --git a/native/mgu-updater/js/updater.js b/native/mgu-updater/js/updater.js
+index d011b44..dbd76d5 100644
+--- a/native/mgu-updater/js/updater.js
++++ b/native/mgu-updater/js/updater.js
+@@ -1211,7 +1211,7 @@ function under(entry, id) {
+ }
+ // Requests only the Store and the phone page may make (they hold the secret);
+ // the phone page offers no restart (web.js).
+-const PRIVILEGED = ['reboot', 'safe-mode-off', 'uninstall', 'rollback', 'setup', 'source-add', 'source-probe', 'source-remove', 'login-start', 'login-cancel', 'token-add', 'token-remove', 'web', 'logs',
++const PRIVILEGED = ['maintenance', 'reboot', 'safe-mode-off', 'uninstall', 'rollback', 'setup', 'source-add', 'source-probe', 'source-remove', 'login-start', 'login-cancel', 'token-add', 'token-remove', 'web', 'logs',
+     'uplink-prefer', 'usb-phone', 'wifi-enable', 'wifi-5ghz', 'wifi-scan', 'wifi-connect', 'wifi-forget', 'proxy-set', 'stats'];
+ // requests that change what is installed
+ const CHANGES = ['install', 'uninstall', 'rollback', 'setup'];
+@@ -1240,9 +1240,9 @@ const UPLINK_WAIT_MS = 12000;           // the uplink answers within its own 10
+ let web = fs.existsSync(path.join(HERE, 'web.js')) ? require('./web') : null;
+ 
+ /* The Store's uid, from MainApp's registry, or null while it is not installed. */
+-function storeUid(conf) {
++function storeUid(conf, app) {
+     try {
+-        const uid = readJson(path.join(conf.oap_root, `oap_${conf.mainapp_uid}`, 'data', 'apps', `${conf.store_app}.json`)).userId;
++        const uid = readJson(path.join(conf.oap_root, `oap_${conf.mainapp_uid}`, 'data', 'apps', `${app || conf.store_app}.json`)).userId;
+         return Number.isInteger(uid) && uid > 0 ? uid : null;
+     } catch (e) {
+         return null;
+@@ -2234,6 +2234,7 @@ class Updater {
+             busy: this.busy,
+             rebooting: this.rebooting,
+             rebootError: this.rebootError,
++            maintenance: true,
+             safeMode: this.safeMode,
+             components: rows
+         };
+@@ -4458,6 +4459,7 @@ class Updater {
+      * 0400) and the phone page (web_secret, web_uid's, 0400). Only they can
+      * make the privileged requests. */
+     writeSecrets() {
++        this.syncMaintenanceSecret();
+         const conf = this.conf;
+         if (conf.web_secret) {
+             try {
+@@ -4513,8 +4515,8 @@ class Updater {
+      * the folder's group, and the groups of oap_root and the folder above
+      * it, through which every app reaches its home (mgu_persist, 0710 and
+      * 0770 on the unit); root's group never. */
+-    storeData() {
+-        const uid = storeUid(this.conf);
++    storeData(app) {
++        const uid = storeUid(this.conf, app);
+         if (!uid) {
+             return null;
+         }
+@@ -4917,6 +4919,122 @@ class Updater {
+         return null;
+     }
+ 
++    /* Each maintenance client receives a separate, per-start capability. */
++    syncMaintenanceSecret() {
++        if (!this.maintenanceClients) this.maintenanceClients = new Map();
++        ['mgu-maintenance', 'sys_monitor'].forEach(id => {
++            const unit = installedApp(this.conf, id) && this.storeData(id);
++            const old = this.maintenanceClients.get(id);
++            if (!unit) { this.maintenanceClients.delete(id); return; }
++            const file = path.join(unit.data, 'maintenance-secret');
++            if (old && old.uid === unit.uid && (old.issuing || (old.secret && fs.existsSync(file)))) return;
++            const client = { uid: unit.uid, secret: null, issuing: true };
++            const secret = crypto.randomBytes(32).toString('hex');
++            this.maintenanceClients.set(id, client);
++            writeAs(file, secret, unit.uid, unit.gid, unit.groups).then(() => { client.secret = secret; })
++                .catch(error => console.log('maintenance secret: ' + error.message))
++                .then(() => { client.issuing = false; });
++        });
++    }
++
++    maintenanceAuthorized(secret, required) {
++        if (!this.maintenanceClients || typeof secret !== 'string' || !/^[a-f0-9]{64}$/.test(secret)) return false;
++        return ['mgu-maintenance', 'sys_monitor'].some(id => {
++            if (required && required !== id) return false;
++            const client = this.maintenanceClients.get(id);
++            return !!(client && client.secret && client.uid === storeUid(this.conf, id) &&
++                installedApp(this.conf, id) && crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(client.secret)));
++        });
++    }
++
++    stopMonitorProcess(req, reply) {
++        if (req.confirm !== true) return 'confirm the process stop';
++        if (this.busy || this.queue.length || this.maintaining) return 'wait for ongoing maintenance';
++        try {
++            const pid = req.pid, start = req.start;
++            if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid ||
++                !Number.isInteger(start) || start <= 0) return 'invalid process identity';
++            const dir = path.join(this.conf.proc_root || '/proc', String(pid));
++            const identity = () => {
++                const report = fs.readFileSync(path.join(dir, 'status'), 'utf8');
++                const identityLine = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(report);
++                const stats = fs.readFileSync(path.join(dir, 'stat'), 'utf8');
++                const end = stats.lastIndexOf(')');
++                const fields = end < 0 ? [] : stats.slice(end + 2).trim().split(/\s+/);
++                if (!identityLine || identityLine.slice(1).some(value => value !== identityLine[1]) ||
++                    Number(fields[19]) !== start || /^[ZX]$/.test(fields[0] || '')) throw new Error('process changed or already ended');
++                return Number(identityLine[1]);
++            };
++            const uid = identity();
++            const registry = path.join(this.conf.oap_root, 'oap_' + this.conf.mainapp_uid, 'data', 'apps');
++            const owners = fs.readdirSync(registry).filter(file => file.endsWith('.json'))
++                .filter(file => Number(readJson(path.join(registry, file)).userId) === uid);
++            if (owners.length !== 1 || uid <= 0 || uid === Number(this.conf.mainapp_uid)) return 'process belongs to a protected or unknown service';
++            const id = owners[0].slice(0, -5);
++            if ([this.conf.store_app, 'robertn_store', 'sys_monitor', 'mgu-maintenance'].indexOf(id) >= 0) return 'this app is protected';
++            const source = path.join(this.conf.oap_root, 'oap_' + uid, 'source');
++            const pkg = readAppJson(path.join(source, 'package.json'));
++            if (!pkg || pkg.name !== id || pkg.mguLocalOnly !== true) return 'BMW and system processes are protected';
++            const args = fs.readFileSync(path.join(dir, 'cmdline'), 'utf8').split('\0');
++            let program = args[0];
++            if (/^(node|nodejs)$/.test(path.basename(program))) {
++                let index = 1;
++                while (/^--(?:expose-gc|no-warnings|max-old-space-size=\d+)$/.test(args[index])) index++;
++                program = args[index];
++            }
++            if (!program || !path.isAbsolute(program) || path.resolve(program).indexOf(source + '/') !== 0 ||
++                fs.realpathSync(program).indexOf(fs.realpathSync(source) + '/') !== 0) return 'process is outside the registered app';
++            if (identity() !== uid) return 'process owner changed';
++            this.signalMonitorProcess(pid);
++            reply({ type: 'maintenance', action: 'process-stop', report: { stopped: pid } });
++            return undefined;
++        } catch (error) {
++            return error.code === 'ENOENT' || error.code === 'ESRCH' ? 'process already ended' : error.message;
++        }
++    }
++
++    signalMonitorProcess(pid) {
++        process.kill(pid, 'SIGTERM');
++    }
++
++    maintenance(req, reply) {
++        const action = req.action || 'status';
++        if (['status', 'snapshot', 'verify', 'preview', 'restore', 'orphan-scan', 'orphan-review', 'orphan-queue', 'orphan-cancel'].indexOf(action) < 0) return 'unknown maintenance action';
++        if (['snapshot', 'restore', 'orphan-queue'].indexOf(action) >= 0 && req.confirm !== true) return 'confirm the maintenance change';
++        if (['verify', 'preview', 'restore'].indexOf(action) >= 0 && (typeof req.name !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(req.name))) {
++            return 'invalid backup name';
++        }
++        if (action === 'restore' && (typeof req.file !== 'string' || !/^[a-zA-Z0-9_.@-]{1,180}\.tgz$/.test(req.file))) return 'invalid package filename';
++        if (['orphan-queue', 'orphan-cancel'].indexOf(action) >= 0 &&
++            (!Number.isInteger(req.uid) || req.uid < 1 || req.uid > 99999999 || typeof req.token !== 'string' || !/^[a-f0-9]{64}$/.test(req.token))) return 'invalid orphan selection';
++        if (action === 'orphan-review' && (!Number.isInteger(req.uid) || req.uid < 1 || req.uid > 99999999)) return 'invalid UID';
++        if (action === 'orphan-queue' && ['archive', 'reclaim'].indexOf(req.mode) < 0) return 'invalid orphan action';
++        if (['snapshot', 'restore', 'orphan-queue'].indexOf(action) >= 0 && (this.busy || this.queue.length)) return 'wait for the running job';
++        if (this.maintaining) return 'a maintenance request is already running';
++        const args = ['maintenance', action];
++        if (action === 'snapshot') args.push('--yes');
++        if (['verify', 'preview', 'restore'].indexOf(action) >= 0) args.push(req.name);
++        if (action === 'restore') args.push(req.file, '--yes');
++        if (action === 'orphan-review') args.push(String(req.uid));
++        if (action === 'orphan-queue') args.push(String(req.uid), req.token, req.mode, '--yes');
++        if (action === 'orphan-cancel') args.push(String(req.uid), req.token);
++        this.maintaining = true;
++        cp.execFile(this.conf.deploy, args, { timeout: 120000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
++            this.maintaining = false;
++            if (err) {
++                reply({ type: 'error', op: 'maintenance', error: String(stderr || err.message).trim().slice(0, 240) });
++                return;
++            }
++            try {
++                const lines = stdout.trim().split('\n');
++                reply({ type: 'maintenance', action, report: JSON.parse(lines[lines.length - 1]) });
++            } catch (e) {
++                reply({ type: 'error', op: 'maintenance', error: 'The deploy tool returned no maintenance report.' });
++            }
++        });
++        return undefined;
++    }
++
+     /* A unit's journal for the phone page: {type:"logs", unit, text}. */
+     logs(req, reply) {
+         if (!web) {
+@@ -5018,6 +5136,10 @@ class Updater {
+      * null when the state answers it, or undefined when it answers later
+      * through reply(msg). */
+     handle(req, reply, client) {
++        if (req.op === 'maintenance' && req.action === 'process-stop') {
++            return this.maintenanceAuthorized(req.secret, 'sys_monitor') ? this.stopMonitorProcess(req, reply) : 'forbidden';
++        }
++        if (req.op === 'maintenance' && this.maintenanceAuthorized(req.secret)) return this.maintenance(req, reply);
+         if (PRIVILEGED.indexOf(req.op) >= 0 && !this.authorized(req.secret) && !(req.op === 'reboot' && this.storeRebootsWithoutSecret())) {
+             return 'forbidden';
+         }
+@@ -5041,6 +5163,7 @@ class Updater {
+         case 'web': return this.setWeb(req.enable === true);
+         case 'proxy-set': return this.setProxy(req.url);
+         case 'stats': return this.setStats(req);
++        case 'maintenance': return this.maintenance(req, reply);
+         case 'logs': return this.logs(req, reply);
+         case 'uplink-prefer':
+         case 'wifi-enable':
+@@ -5318,6 +5441,7 @@ class Updater {
+                 if (storeUid(this.conf) !== this.storeSecretUid || this.storeSecretGone()) {
+                     this.writeSecrets();
+                 }
++                this.syncMaintenanceSecret();
+                 this.watchLost();
+                 let target;
+                 try {

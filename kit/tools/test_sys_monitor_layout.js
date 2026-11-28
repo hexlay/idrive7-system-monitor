@@ -27,10 +27,12 @@ const KIT = path.join(ROOT, 'kit', 'runtime');
 const PNG_DIR = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const { Recorder, play } = require(path.join(KIT, 'record'));
 const { Canvas } = require(path.join(KIT, 'canvas'));
+const { Display, FULL, HMI } = require(path.join(KIT, 'display'));
 const themes = require(path.join(KIT, 'themes'));
 const realG = require(path.join(KIT, 'gauges'));
 const realProcs = require(path.join(APP, 'procs'));
 const { SampleSampler } = require(path.join(APP, 'sample'));
+const spec = require(path.join(APP, 'app.json'));
 
 const MB = 1024 * 1024;
 const W = 1600, H = 520;
@@ -110,6 +112,7 @@ function box(s, x, y, size, opts, w) {
 function recorder(w, h) {
     const r = new Recorder(w, h);
     r.own = true;                       // the kit runs the screen: targets and the app's own buttons are drawn
+    r.chrome = {};
     r.extra = mode.extra;
     r.minText = mode.minText;
     const text = r.text.bind(r);
@@ -120,6 +123,26 @@ function recorder(w, h) {
         return drawn;
     };
     return r;
+}
+
+function preview(canvas, theme) {
+    const body = new Canvas(W, H + (canvas.extra || 0));
+    play(canvas.words(), body);
+    const tabInfo = canvas.chrome.tabs;
+    if (!tabInfo) return body;
+    const tabs = Display.prototype._tabList.call({
+        tabInfo, own: () => true,
+        hasSettings: () => spec.screens[0].buttons.some(button => button[0] === 'BTN_SETTINGS')
+    });
+    assert.deepStrictEqual(tabs.tabs, ['Overview', 'Processor', 'Processes', 'Maintenance', 'Settings']);
+    const top = FULL.headH, crop = FULL.src.y;
+    const result = new Canvas(W, top + body.h - crop);
+    result.drawImage(body.d.subarray(crop * W * 4), W, body.h - crop, 0, top, W, body.h - crop);
+    result.fillRect(0, 0, W, top, HMI.headBg);
+    realG.header(result, Object.assign({}, theme, { bg: HMI.headBg }), 0, 0,
+        HMI.status.x - HMI.left, top, spec.title, tabs.tabs, tabs.sel, tabs.badges, true, true, 1);
+    assert.strictEqual(result.tabRects.length, tabs.tabs.length, 'every header tab fits before the status area');
+    return result;
 }
 // G.panel draws its title in a cached layer: noted here, where it lands on the page
 const G = Object.assign({}, realG, {
@@ -229,8 +252,7 @@ async function runApp(m, name) {
             const f = frame, cv = last;
             check(name + ' / ' + what, f, cv);
             if (PNG_DIR) {
-                const c = new Canvas(W, H + (cv.extra || 0));
-                play(cv.words(), c);
+                const c = preview(cv, ctx.theme());
                 const file = path.join(PNG_DIR, (name + '-' + String(++shot).padStart(2, '0') + '-' + what).replace(/[^\w.-]+/g, '_') + '.png');
                 fs.writeFileSync(file, c.png());
             }
@@ -249,6 +271,8 @@ async function scenario(m, name) {
     await a.wait(190);
     a.look('overview');
     await a.tab(1); a.look('processor');
+    await a.tab(3); a.look('maintenance');
+    await a.tap('maintenance-scan'); a.look('maintenance orphan scan');
     await a.tab(2); a.look('processes');
     // every column, both ways round
     for (const by of ['name', 'count', 'mem', 'pct', 'grow', 'cpu']) {

@@ -33,6 +33,8 @@ Open **Maintenance** between **Processes** and **Settings**.
 
 The Maintenance tab and process stop use the [matching updater and deploy patch](deploy/maintenance-backend.patch). The original monitoring pages are available without that backend.
 
+The Maintenance tab needs a compatible updater and deploy tool on the head unit. A read-only backend can provide the UID inventory and orphan scan while backup creation, restore, UID changes, and process stop remain disabled. If the tab shows **Maintenance setup required**, the updater has not issued this app its maintenance credential.
+
 | Processor | Processes |
 | :---: | :---: |
 | ![System Monitor Processor](docs/screenshots/sys_monitor_processor.png) | ![System Monitor Processes](docs/screenshots/sys_monitor_processes.png) |

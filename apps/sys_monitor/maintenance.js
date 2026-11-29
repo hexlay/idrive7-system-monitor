@@ -7,7 +7,10 @@ function request(dataDir, action, options) {
     return new Promise((resolve, reject) => {
         let secret;
         try { secret = fs.readFileSync(path.join(dataDir, 'maintenance-secret'), 'utf8').trim(); }
-        catch (e) { reject(new Error('Maintenance backend unavailable')); return; }
+        catch (e) {
+            reject(new Error(e.code === 'ENOENT' ? 'Maintenance setup required' : 'Cannot read maintenance access'));
+            return;
+        }
         if (!/^[a-f0-9]{64}$/.test(secret)) { reject(new Error('Maintenance access unavailable')); return; }
         const socket = net.connect('/dev/shm/mgu-updater/updater.sock');
         let buffer = '', done = false;
@@ -29,11 +32,16 @@ function request(dataDir, action, options) {
                 try {
                     const result = JSON.parse(line);
                     if (result.type === 'maintenance' && result.action === action) return end(null, result.report);
-                    if (result.type === 'error' && result.op === 'maintenance') return end(new Error(result.error));
+                    if (result.type === 'error' && result.op === 'maintenance') {
+                        const message = result.error === 'forbidden' ? 'Updater rejected maintenance access' :
+                            result.error === 'unknown op' ? 'Updater lacks maintenance support' : result.error;
+                        return end(new Error(message || 'Maintenance request failed'));
+                    }
                 } catch (e) { return end(new Error('Invalid maintenance response')); }
             }
         });
-        socket.on('error', () => end(new Error('Maintenance backend unavailable')));
+        socket.on('error', error => end(new Error(error.code === 'EACCES' || error.code === 'EPERM' ?
+            'Updater access denied' : 'Maintenance updater unreachable')));
         socket.on('timeout', () => end(new Error('Maintenance request timed out')));
         socket.on('close', () => end(new Error('Maintenance connection closed')));
     });
@@ -83,7 +91,7 @@ function tab(dataDir, sample, redraw) {
             { key: 'maintenance-' + key, busy: pending });
         button(48, 251, 360, 'Backups', () => open('backups'), 'backups');
         button(48, 306, 360, 'Scan orphaned UIDs', () => open('orphans'), 'scan');
-        button(48, 361, 360, 'Create backup', sample ? null :
+        button(48, 361, 360, 'Create backup', sample || !u || error ? null :
             () => confirm('Back up app inventory and staged packages?', 'snapshot', { confirm: true }), 'create');
         const queued = report.orphans && report.orphans.queue;
         const message = error || (sample ? 'Sample data only' : pending ? 'Working…' :
@@ -102,11 +110,11 @@ function tab(dataDir, sample, redraw) {
         let entries = [];
         const scans = report.orphans || {};
         if (page === 'orphans') {
-            if (scans.queue) entries.push(['Cancel queued UID ' + scans.queue.uid, 'Waiting for startup', () =>
+            if (!error && scans.queue) entries.push(['Cancel queued UID ' + scans.queue.uid, 'Waiting for startup', () =>
                 send('orphan-cancel', { uid: scans.queue.uid, token: scans.queue.token })]);
             if (scans.result) entries.push(['Last action · UID ' + scans.result.uid + ' · ' + scans.result.state,
                 scans.result.error || scans.result.archive || '', null]);
-            entries = entries.concat((scans.rows || []).map(row => [
+            entries = entries.concat((error ? [] : scans.rows || []).map(row => [
                 (row.id || 'Unknown app') + ' · UID ' + row.uid, row.reason, () => open('orphan', row)
             ]));
         } else if (page === 'orphan') {
@@ -115,8 +123,8 @@ function tab(dataDir, sample, redraw) {
                 entries.push([row.id || 'Unknown app', [row.version, row.installedVersion && 'Registered ' + row.installedVersion, row.reason].filter(Boolean).join(' · '), null]);
                 const queue = mode => confirm((mode === 'reclaim' ? 'Archive and reclaim' : 'Archive only') + ' UID ' + row.uid + ' at startup?',
                     'orphan-queue', { uid: row.uid, token: row.token, mode, confirm: true });
-                if (row.canArchive) entries.push(['Archive only', 'Keep the original home', !scans.queue ? () => queue('archive') : null]);
-                if (row.canReclaim) entries.push(['Archive and reclaim', 'Verify ownership and archive before removing the home', !scans.queue ? () => queue('reclaim') : null]);
+                if (!error && row.canArchive) entries.push(['Archive only', 'Keep the original home', !scans.queue ? () => queue('archive') : null]);
+                if (!error && row.canReclaim) entries.push(['Archive and reclaim', 'Verify ownership and archive before removing the home', !scans.queue ? () => queue('reclaim') : null]);
             }
             entries.push(['Leave unchanged', '', () => open('orphans')]);
         } else if (page === 'backup') {
@@ -125,12 +133,18 @@ function tab(dataDir, sample, redraw) {
                 () => send('verify', { name: chosen.name })]);
             const preview = report.preview && report.preview.name === chosen.name ? report.preview.packages : [];
             preview.forEach(pkg => entries.push([pkg.id + '  ' + pkg.version, pkg.blocked || 'Stage for the next start',
-                pkg.blocked ? null : () => confirm('Restore ' + pkg.id + ' ' + pkg.version + '?', 'restore',
+                pkg.blocked || error ? null : () => confirm('Restore ' + pkg.id + ' ' + pkg.version + '?', 'restore',
                     { name: chosen.name, file: pkg.file, confirm: true })]));
             entries.push(['Back to backups', '', () => open('backups')]);
         } else entries = (report.snapshots || []).map(row => [row.name, row.files + ' backup entries', () => open('backup', row)]);
-        if (!entries.length) cv.text(sample ? 'Maintenance uses the updater on the head unit.' :
-            page === 'orphans' ? 'No orphan homes reported' : 'No backups listed', 483, 144, 25, t.dim);
+        if (!entries.length) {
+            const empty = error === 'Maintenance setup required' ? 'Install a compatible maintenance updater and open this tab again.' :
+                error ? 'Unable to load maintenance results' : pending ? 'Loading maintenance results…' :
+                    sample ? 'Maintenance uses the updater on the head unit.' :
+                        page === 'orphans' && report.orphans ? 'No orphan homes reported' :
+                            page === 'backups' && report.snapshots ? 'No backups listed' : 'Maintenance results unavailable';
+            cv.text(fit(cv, empty, 1044, 25), 483, 144, 25, t.dim);
+        }
         const visible = 6;
         scroll = Math.min(scroll, Math.max(0, entries.length - visible));
         cv.scroll = entries.length > visible;
